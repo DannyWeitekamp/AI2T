@@ -16,22 +16,6 @@ python3 -m pip install -r requirements.txt
 python3 -m pip install -e .
 ```
 
-# Tic Tac Toe Example
-This example is a simple command line app where you can train a single agent to take legal Tic Tac Toe moves against itself. One of the main benefits of this example is the ability to try out different types of agents and confirm they all work without errors.
-
-```bash
-python3 examples/tic-tac-toe.py
-```
-
-Follow the on screen prompts to train the agent to take moves.
-
-To try out different types of agents you can provide a different value for the -agent argument:
-
-```bash
-python3 examples/tic-tac-toe.py -agent Modular
-```
-
-
 # Papers and Other Documentation
 1. Chris’s Thesis [link](http://christopia.net/thesis) specifically Chapter 3
     * Probably the best current source on the framework in writing

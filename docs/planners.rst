@@ -25,14 +25,6 @@ FO Planner
    :undoc-members:
    :show-inheritance:
 
-VectorizedPlanner
------------------
-
-.. automodule:: ai2t.planners.VectorizedPlanner
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 Action Planner
 --------------
 

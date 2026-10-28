@@ -15,14 +15,6 @@ Base Agents
    :show-inheritance:
 
 
-ExpertaAgent
--------------
-
-.. automodule:: ai2t.agents.experta_agent
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 ModularAgent
 ------------
 
