@@ -2,7 +2,7 @@ import warnings
 from abc import ABCMeta
 from abc import abstractmethod
 # from ...extending import new_register_decorator, registries
-from cre.utils import PrintElapse
+from ai2t.utils import PrintElapse
 from ..registers import register_how
 
 
@@ -28,12 +28,41 @@ class BaseHow(metaclass=ABCMeta):
 # --------------------------------------------------
 # : SetChaining
 
-from numba.types import string, f8
-from cre.sc_planner import SetChainingPlanner
-from cre.func import CREFunc
-from ai2t.prior_knowledge.conv_funcs import register_conversion
+import cre
+from cre import SetChainingPlanner, Func, Var
 
-# func_registry = registries['func']
+# A depth-0 explanation is a bare Var (the value itself) rather than a Func.
+def _n_args(func_comp):
+    return func_comp.n_args if isinstance(func_comp, Func) else 1
+
+def _n_heads(func_comp):
+    ''' The number of arguments a Func reads, counting a reused fact once
+        per use, e.g. 3 for a.value + b.value + b.value. The planner gives
+        uses of the same fact one var (and one match entry); numba-CRE gave
+        each use its own, which this counts. '''
+    if(isinstance(func_comp, Func)):
+        return sum(len(heads) for heads in func_comp.head_vars)
+    return 1
+
+def _depth(func_comp):
+    return func_comp.depth if isinstance(func_comp, Func) else 0
+
+def _n_funcs(func_comp):
+    return func_comp.n_funcs if isinstance(func_comp, Func) else 0
+
+def _name_vars_by_position(func_comp):
+    ''' Names the vars of an explanation a, b, c, ... by argument position,
+        as the numba-CRE planner named them. A Func is renamed in place; a
+        bare Var is rebuilt, with its deref chain, as `a`. '''
+    if(isinstance(func_comp, Func)):
+        for i, var in enumerate(func_comp.vars):
+            func_comp.rename_var(var, chr(ord('a')+i) if i < 26 else f"v{i}")
+    elif(isinstance(func_comp, Var)):
+        renamed = Var(func_comp.get_base_type(), 'a')
+        for attr in str(func_comp).split(".")[1:]:
+            renamed = getattr(renamed, attr)
+        func_comp = renamed
+    return func_comp
 
 class ExplanationSet():
     def __init__(self, explanation_tree, arg_foci=None,
@@ -52,10 +81,12 @@ class ExplanationSet():
                     if(max_expls != -1 and i >= max_expls-1): break
 
                     # Skip 
-                    if(func_comp.n_args != len(match) or
-                       (arg_foci is not None and func_comp.n_args != len(arg_foci))):
+                    # Skip explanations that reuse a fact, as numba-CRE did.
+                    if(_n_heads(func_comp) != len(match) or
+                       (arg_foci is not None and _n_heads(func_comp) != len(arg_foci))):
                         continue
 
+                    func_comp = _name_vars_by_position(func_comp)
                     if(self.post_func is not None):
                         func_comp = self.post_func(func_comp)
 
@@ -77,7 +108,7 @@ class ExplanationSet():
                         # print("foci_match", foci_match, [m.id for m in match], [a.id for a in arg_foci], func_comp)
                     # tup = (not foci_match, func_comp.depth, abs(func_comp.n_args-len(match)), func_comp.n_funcs)
 
-                    tup = (func_comp.depth, abs(func_comp.n_args-len(match)), func_comp.n_funcs)
+                    tup = (_depth(func_comp), abs(_n_args(func_comp)-len(match)), _n_funcs(func_comp))
                     return tup 
                 self.explanations = sorted(self.explanations, key=expl_key)
                 # if(len(self.explanations) > 0):
@@ -99,14 +130,8 @@ class ExplanationSet():
         for func, match in self.explanations:
             yield (func, match) 
 
-@register_conversion(name="NumericalToStr")
-@CREFunc(signature=string(f8),
-    shorthand="s({0})")
-def NumericalToStr(x):
-    if(int(x) == x):
-        return str(int(x))
-    else:
-        return str(x)
+# Writes a float answer as an int when it is one, e.g. 6.0 -> "6".
+NumericalToStr = cre.NumericalToStr
 
 
 @register_how
@@ -124,8 +149,8 @@ class SetChaining(BaseHow):
         self.float_to_str = float_to_str
         self.fact_types = kwargs.get('fact_types', self.agent.fact_types if (self.agent) else [])
         for fn in function_set:
-            assert isinstance(fn, CREFunc), \
-"function_set must consist of CREFunc intances for SetChaining how-learning mechanism." 
+            assert isinstance(fn, Func), \
+"function_set must consist of Func instances for SetChaining how-learning mechanism." 
 
 
     def _search_for_explanations(self, goal, values, extra_consts=[],  **kwargs):
@@ -135,7 +160,7 @@ class SetChaining(BaseHow):
         kwargs['search_depth'] = kwargs.get('search_depth', self.search_depth)
         
         # Make a new planner instance and fill it with values 
-        planner = SetChainingPlanner(self.fact_types)
+        planner = SetChainingPlanner()
         for i, v in enumerate(values):
             # print(":", i, v, v.value if hasattr(v,'value') else None)
             planner.declare(v)
@@ -144,8 +169,11 @@ class SetChaining(BaseHow):
             planner.declare(v,is_const=True)
 
         # Search for explanations
-        explanation_tree = planner.search_for_explanations(goal, **kwargs)
-        self.num_forward_inferences = planner.num_forward_inferences
+        search_kwargs = {k : kwargs[k] for k in
+            ('search_depth', 'min_stop_depth', 'min_solution_depth', 'fewer_solutions')
+            if k in kwargs}
+        explanation_tree = planner.search_for_explanations(goal, kwargs['funcs'], **search_kwargs)
+        self.num_forward_inferences = planner.count_forward_inferences()
         return explanation_tree
 
     def get_explanations(self, state, goal, arg_foci=None, float_to_str=None,

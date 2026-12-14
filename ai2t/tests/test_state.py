@@ -1,10 +1,9 @@
 from ai2t.env.environment import Component, Button, TextField, Container
 from ai2t.env.state import encode_neighbors, State
 
-from numba.types import unicode_type
-from cre import MemSet
-from cre.transform import MemSetBuilder, Flattener, FeatureApplier, RelativeEncoder, Vectorizer
-from cre.default_funcs import Equals
+from cre import FactSet, Flattener, RelativeEncoder, Vectorizer, Var
+from ai2t.prior_knowledge.funcs import Equals
+from ai2t.prior_knowledge.feature_factory import apply_features
 
 def new_mc_addition_state(upper, lower):
     upper, lower = str(upper), str(lower)
@@ -57,113 +56,65 @@ def new_mc_addition_state(upper, lower):
 def test_encode_neighbors():
     pass
 
+def _vals(fs):
+    return set(fact[len(fact)-1] for fact in fs)
+
 def test_flatten_featurize():
     agent = object()
     state_cls = State(agent)
 
-
-    fl = Flattener((Component, Button, TextField, Container))
-    fe = FeatureApplier([Equals(unicode_type, unicode_type)])
-
     @state_cls.register_transform(is_incremental=True, prereqs=['working_memory'])
     def flat(state):
         wm = state.get('working_memory')
-        return fl(wm)
+        return Flattener(use_vars=True).apply(wm)
 
     @state_cls.register_transform(is_incremental=True, prereqs=['flat'])
     def flat_featurized(state):
         flat = state.get('flat')
-        return fe(flat)
+        return apply_features(flat, [Equals])
 
-    # print(transfrom_registry)
-
-    a = TextField(id="a",value="a")
-    b = TextField(id="b",value="b")
-    c = TextField(id="c",value="c")
-    d = TextField(id="d",value="a")
-    wm = MemSet()
-    wm.declare(a)
-    wm.declare(b)
-    wm.declare(c)
-    wm.declare(d)
+    def new_wm(values):
+        wm = FactSet()
+        for _id, val in zip("abcd", values):
+            wm.declare(TextField(id=_id, value=val, locked=False))
+        return wm
 
     state = state_cls()
-    state.set("working_memory", wm)
+    state.set("working_memory", new_wm(["a", "b", "c", "a"]))
     flat = state.get("flat")
     feat = state.get("flat_featurized")
-    
-    assert set([fact.val for fact in flat]) == {False, "a", "b", "c"}
-    assert set([fact.val for fact in feat]) == {True, False, "a", "b", "c"}
-    
-    print(flat)
-    print(feat)
 
-    a = TextField(id="a",value="A")
-    b = TextField(id="b",value="B")
-    c = TextField(id="c",value="A")
-    d = TextField(id="d",value="A")
-    wm = MemSet()
-    wm.declare(a)
-    wm.declare(b)
-    wm.declare(c)
-    wm.declare(d)
+    # Flat facts are (var.attr, value) for the visible members: value, locked
+    assert _vals(flat) == {False, "a", "b", "c"}
+    assert all(len(fact) == 2 for fact in flat)
+    # Equals over each ordered pair of distinct str facts
+    n_str = sum(isinstance(fact[1], str) for fact in flat)
+    assert len(feat) == len(flat) + n_str * (n_str-1)
+    assert _vals(feat) == {True, False, "a", "b", "c"}
+    assert any(str(f) == "(x0 == x1, a.value, d.value, True)" for f in feat)
 
-    state.set("working_memory", wm)
+    state.set("working_memory", new_wm(["A", "B", "A", "A"]))
     flat = state.get("flat")
     feat = state.get("flat_featurized")
-    
-    assert set([fact.val for fact in flat]) == {False, "A", "B"}
-    assert set([fact.val for fact in feat]) == {True, False, "A", "B"}
-
-    print(flat)
-    print(feat)
+    assert _vals(flat) == {False, "A", "B"}
+    assert _vals(feat) == {True, False, "A", "B"}
+    assert any(str(f) == "(x0 == x1, c.value, d.value, True)" for f in feat)
 
 
 def test_full_when_pipeline():
-    from numba.types import f8, boolean, string
-    from cre import Var
-    py_dicts = new_mc_addition_state(567,891)
-    print(py_dicts)
+    py_dicts = encode_neighbors(new_mc_addition_state(567,891))
+    wm = FactSet.from_py(py_dicts, ignore_unknown_keys=True)
 
-    agent = object()
-    state_cls = State(agent)
-
-    fact_types = (Component, Button, TextField, Container)
-    val_types = [f8, string, boolean]
-
-    msb = MemSetBuilder()
-    fl = Flattener(fact_types)
-    fe = FeatureApplier([Equals(string, string)])
-    re = RelativeEncoder(fact_types)
-    ve = Vectorizer(val_types)
-
-    @state_cls.register_transform(is_incremental=True, prereqs=['working_memory'])
-    def flat(state):
-        wm = state.get('working_memory')
-        return fl(wm)
-
-    @state_cls.register_transform(is_incremental=True, prereqs=['flat'])
-    def flat_featurized(state):
-        flat = state.get('flat')
-        return fe(flat)
-
-    state = state_cls()
-    py_dicts = encode_neighbors(py_dicts)
-    wm = msb(py_dicts)
-    state.set("working_memory", wm)
-
-    wm = state.get('working_memory')
-    flat_featurized = state.get('flat_featurized')
+    flat = Flattener(use_vars=True).apply(wm)
+    feat = apply_features(flat, [Equals])
 
     _vars = [Var(TextField,"sel")]
     facts = [wm.get_fact(id='0_answer')]
+    rel = RelativeEncoder(wm).encode_relative_to(feat, facts, _vars)
+    assert any(str(f) == "(sel.above.value, '1')" for f in rel)
 
-    re.set_in_memset(wm)
-    rel = re.encode_relative_to(flat_featurized, facts, _vars)
-
-    vec = ve(rel)
-
-    print(vec)
+    nom, cont = Vectorizer(one_hot_nominals=False).apply(rel)
+    assert len(nom) == len(rel)
 
 
 

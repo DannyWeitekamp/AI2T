@@ -24,7 +24,7 @@ transfrom_registry = registries['transform']
 
 # A dictionary of to_type : {**from_type : transform_func}
 # registered_transforms = {}
-from cre.utils import PrintElapse
+from ai2t.utils import PrintElapse
 
 
 # Usage Note: State is a class factory of itself

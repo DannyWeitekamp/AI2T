@@ -330,7 +330,7 @@ class TextToPolicyParser():
     self.display_parse = display_parse
     self.display_options = display_options
 
-    from cre.utils import PrintElapse
+    from ai2t.utils import PrintElapse
     with PrintElapse("spacy load time"):
       self.nlp = spacy.load(spacy_model)
       

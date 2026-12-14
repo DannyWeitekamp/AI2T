@@ -120,7 +120,10 @@ class BaseDIPLAgent(object):
         self.constraints = config_get(['constraints','environment', 'env'], default='html',
             registry=registries.get('constraint',[]))
 
-        self.conversions = list(registries.get('conversion',[]))
+        # Funcs left out of how-parts' minimal strings (see Func.minimal_str):
+        #  how-learning wraps float answers in NumericalToStr.
+        import cre
+        self.conversions = [cre.NumericalToStr]
 
         self.config = {k:v for k,v in config.items() if k not in covered}
 

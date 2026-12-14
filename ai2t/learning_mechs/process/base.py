@@ -191,7 +191,6 @@ class CompoundSkillBase(SkillBase):
             return
 
         self_vars = self.where_lrn_mech.vars
-        self_var_ptrs = np.array([x.get_ptr() for x in self_vars], dtype=np.int64)
         
         self.child_params = [None]*len(child_skills)
         self_conds = self.where_lrn_mech.conds
@@ -219,20 +218,16 @@ class CompoundSkillBase(SkillBase):
             #   the method conditions that can map the variable by 
             #   dereferencing from an attribute of an already mapped var.
 
-            known_var_ptrs = np.array([v.get_ptr() for i, v in enumerate(child_vars) if params[i]], dtype=np.int64)
-            child_var_ptrs = np.array([v.get_ptr() for i, v in enumerate(child_vars)], dtype=np.int64)
+            child_aliases = [v.get_alias() for v in child_vars]
             for i, child_var in enumerate(child_vars): 
                 if(params[i] is None):
-                    child_var_ptr = child_var.get_ptr()
                     param_var = find_adj_in_conds(
-                        child.where_lrn_mech.conds,
-                        child_var_ptr, 
-                        known_var_ptrs#self_var_ptrs
-                    )
+                        child.where_lrn_mech.conds, child_var)
                     base_ind = -1
-                    if(param_var):
-                        base_ptr = param_var.get_base_ptr()
-                        base_ind = arg_map[np.nonzero(child_var_ptrs==base_ptr)[0][0]]
+                    if(param_var is not None):
+                        base_alias = param_var.get_base().get_alias()
+                        if(base_alias in child_aliases):
+                            base_ind = arg_map[child_aliases.index(base_alias)]
                     params[i] = (base_ind, param_var)
 
                     # params[i] = ()
@@ -566,28 +561,35 @@ class MacroSkill(CompoundSkillBase):
         return macro_apps
 
 from numba import njit
-from cre.conditions import conds_get_distr_dnf, VarType, cast, i8
-from cre.utils import PrintElapse
+from cre import Var, Func, Literal, Logic
 
-@njit(cache=True)
-def find_adj_in_conds(conds, target_ptr, src_ptrs):
-    distr_dnf = conds_get_distr_dnf(conds)
-    for k, distr_conjunct in enumerate(distr_dnf):
-        for j, var_conjuct in enumerate(distr_conjunct):
-            # print("----")
-            for i, lit in enumerate(var_conjuct):
-                if(not lit.is_alpha):
-                    va = cast(lit.op.root_arg_infos[0].ptr, VarType)
-                    vb = cast(lit.op.root_arg_infos[1].ptr, VarType)
-                    if(cast(va,i8) == target_ptr):
-                        return vb
-                        # print("HAS TARGET", va, vb)
-                    elif(cast(vb,i8) == target_ptr):
-                        # print("HAS TARGET", vb, va)
-                        return va
-                        
-                    else:
-                        continue
+def find_adj_in_conds(conds, target_var):
+    ''' The other side of the first two-var literal in `conds` that relates
+        `target_var` to another var, e.g. Sel.above for `Sel.above == Nbr0`
+        when `target_var` is Nbr0. None if there is none. '''
+    alias = target_var.get_alias()
+    def is_target(v):
+        return isinstance(v, Var) and len(v) == 0 and v.get_alias() == alias
+
+    def visit(logic):
+        for item in logic.get_items():
+            if(isinstance(item, Logic)):
+                found = visit(item)
+                if(found is not None):
+                    return found
+            elif(isinstance(item, Literal) and len(set(item.var_inds)) > 1):
+                func = item.obj
+                if(not isinstance(func, Func) or func.n_root_args != 2):
+                    continue
+                va, vb = func.get_arg(0), func.get_arg(1)
+                if(not (isinstance(va, Var) and isinstance(vb, Var))):
+                    continue
+                if(is_target(va)):
+                    return vb
+                elif(is_target(vb)):
+                    return va
+        return None
+    return visit(conds)
 
 # -----------------------
 # : Method Skills

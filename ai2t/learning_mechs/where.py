@@ -2,7 +2,7 @@ import warnings
 from abc import ABCMeta
 from abc import abstractmethod
 from .registers import register_where
-from cre.utils import PrintElapse
+from ai2t.utils import PrintElapse
 import numpy as np
 
 # ------------------------------------------------------------------------
@@ -63,7 +63,25 @@ class BaseWhere(metaclass=ABCMeta):
 # --------------------------------------------
 # : AntiUnify
 
-from cre import Conditions, Var
+from cre import Var, AND, Logic, get_neighbors, WN_VAR_TYPE, WN_UNBOUND, WN_FAIL
+
+# The members a where-pattern describes: visible non-semantic ones (e.g.
+#  'locked'), unique ids, and the relations between the matched facts.
+WHERE_MEMBER_FLAGS = [{"visible" : True, "semantic" : False}, {"unique_id" : True},
+                      {"relational" : True}]
+
+def conds_from_facts(match, _vars, beta_weight=10.0):
+    ''' A pattern describing the facts in `match` (bound to `_vars`), with
+        their direct neighbors joined in as variables with no literals of
+        their own. Relations between the matched facts weigh `beta_weight`.'''
+    conds = Logic.from_facts(match, vars=_vars, member_flags=WHERE_MEMBER_FLAGS)
+    conds = conds.reweight(lambda lit: beta_weight if len(set(lit.var_inds)) > 1 else None)
+    nbrs, links = get_neighbors(match, member_flags={"relational" : True})
+    if(len(nbrs) > 0):
+        all_vars = list(_vars) + [Var(nb._fact_type, f"Nbr{k}") for k, nb in enumerate(nbrs)]
+        joins = [getattr(all_vars[s], attr) == all_vars[d] for s, attr, d in links]
+        conds = conds & AND(*all_vars[len(match):], *joins)
+    return conds
 
 class BaseCREWhere(BaseWhere):
     def __init__(self, skill, **kwargs):
@@ -94,7 +112,6 @@ class BaseCREWhere(BaseWhere):
         if(self.constraint_builder):
             self._base_conds = self.constraint_builder(self.vars)
         else:
-            from cre.conditions import AND
             self._base_conds = AND(*self.vars)
 
     def _ensure_vars(self, match, var_names=None):
@@ -115,9 +132,9 @@ class BaseCREWhere(BaseWhere):
             # print(self.skill.how_part)
             # print(match)
             raise ValueError()
-        if(not self._base_conds.check_match(match, wm)):
+        if(not self._base_conds.check_match(match)):
             return 0.0 
-        return self.conds.score_match(match, wm)
+        return self.conds.score_match(match)
 
     def as_conditions(self):
         return self.conds
@@ -127,9 +144,14 @@ class BaseCREWhere(BaseWhere):
         matches = []
 
         if(self.conds is not None):
-            matches = self.conds.get_matches(wm, 
-                match_len=len(self.vars))
-        matches = list(matches)
+            # Keep just the pattern's own vars (not neighbors), once each.
+            n, seen = len(self.vars), set()
+            for m in self.conds.get_matches(wm):
+                m = list(m)[:n]
+                key = tuple(getattr(f, 'id', None) for f in m)
+                if(key not in seen):
+                    seen.add(key)
+                    matches.append(m)
         return matches
 
     def get_partial_matches(self, state, 
@@ -137,19 +159,20 @@ class BaseCREWhere(BaseWhere):
         wm = state.get('working_memory')        
         matches = []
         if(self.conds is not None):
-            matches = self.conds.get_partial_matches(
-                wm, match, tolerance=tolerance,
-                return_scores=True, match_len=len(self.vars))
-
-            # matches = [(s, m[:len(self.vars)]) for s,m in matches]
+            n = len(self.vars)
+            for m in self.conds.get_partial_matches(wm, match, tolerance=tolerance):
+                try:
+                    score = self.conds.score_match(m)
+                except ValueError:
+                    score = 0.0
+                matches.append((score, list(m)[:n]))
         return matches
 
     def check_match(self, state, match):
         # TODO: implement in CRE
         if(self.conds is None):
             return False
-        wm = state.get("working_memory")
-        return self.conds.check_match(match, wm)
+        return self.conds.check_match(match)
 
     def get_info(self,**kwargs):
         return {
@@ -168,49 +191,27 @@ class BaseCREWhere(BaseWhere):
         elif(other.conds is None):
             new_conds = self.conds
         elif(return_remap):
-            from cre.conditions import AND
-            # print(self.conds)
-            # print("+++++")
-            # print(other.conds)
-            remap_info = self.conds.structure_map(other.conds,
-                fixed_inds=fixed_inds,
-                drop_unconstr=True, drop_no_beta=drop_no_beta)
+            new_conds, var_map = self.conds.antiunify(other.conds,
+                fixed_inds=fixed_inds, drop_unsupported=True,
+                drop_no_beta=drop_no_beta, return_map=True)
 
-            _, _, remap, keep_mask_a, _ = remap_info
-            new_conds = self.conds.masked_copy(keep_mask_a, remap)
+            # remap[i]: the position in other's vars of the var self's var i
+            #  was paired with, or -1 if it was dropped.
+            other_pos = {v.get_alias() : j for j, v in enumerate(other.conds.get_vars())}
+            remap = np.array([-1 if v is None else other_pos.get(v.get_alias(), -1)
+                              for v in var_map.values()], dtype=np.int64)
+            keep_mask_a = remap != -1
+            remap_info = (1.0, None, remap, keep_mask_a, None)
 
-            # If drop_no_beta then remove variables 
-            #  which do not have any 
-            # if(drop_no_beta):
-
-
-            # print("REMAP", remap)
-            # print(self.conds)
-            # print("+++++")
-            # print(other.conds)
-            # print("----------")
-            # print(new_conds)
-            # print(remap)
             mask = (remap != -1) & (remap < len(other.vars))
-            # print("MASK", mask)
             _vars = [v for i,v in enumerate(_vars) if mask[i]]
 
             # Ensure that the new conds are reordered to begin with
             #  the main variables of the pattern
             if(len(_vars) > 0  and new_conds is not None):
                 new_conds = AND(*_vars) & new_conds
-            # print("------------")
-            # print(remap, len(self.vars), len(other.vars), len(_vars))
-            # print("------")
-            # print("THIS ONE", remap)
         else:
-            # print(self.conds)
-            # print(other.conds)
-            # print("------")
-            # with PrintElapse("Antiunify"):
-            new_conds = self.conds.antiunify(other.conds, drop_unconstr=True)
-
-            # print(new_conds)
+            new_conds = self.conds.antiunify(other.conds, drop_unsupported=True)
 
         new_mech.conds = new_conds
         if(new_conds is not None):
@@ -264,7 +265,7 @@ class AntiUnify(BaseCREWhere):
 
         # print(self.conds)
         # Skip generalizing if check_match already succeeds.
-        if(self.conds and self.conds.check_match(match, wm)):
+        if(self.conds and self.conds.check_match(match)):
             return
 
         self.fit_record.append({
@@ -280,10 +281,7 @@ class AntiUnify(BaseCREWhere):
         self.id_sets[match_ids] = (state, match, reward, var_names)
 
         # print(match, _vars)
-        conds = Conditions.from_facts(match, _vars, 
-            alpha_flags=[("visible","~semantic"), ('unique_id',)],
-            beta_weight=10.0
-        )
+        conds = conds_from_facts(match, _vars, beta_weight=10.0)
         # print("vvvvvvvvvvvvvvvvv")
         # print(repr(wm))
         # print(self.conds)
@@ -299,7 +297,7 @@ class AntiUnify(BaseCREWhere):
                 # print("++++++++++")
                 # print(conds)
                 # print('---')
-                self.conds = self._base_conds & self.conds.antiunify(conds, fix_same_var=True, drop_unconstr=True)
+                self.conds = self._base_conds & self.conds.antiunify(conds, fix_same_var=True, drop_unsupported=True)
                 # print(self.conds)
 
         # if(repr(self.skill.how_part) == "NumericalToStr(TensDigit(Add3(CastFloat(a.value), CastFloat(b.value), CastFloat(c.value))))"):
@@ -402,7 +400,7 @@ class Generalize(BaseCREWhere):
         wm = state.get("working_memory")
 
         # Skip generalizing if check_match already succeeds.
-        if(self.conds and self.conds.check_match(match, wm)):
+        if(self.conds and self.conds.check_match(match)):
             return
 
         self.fit_record.append({
@@ -418,53 +416,29 @@ class Generalize(BaseCREWhere):
         self.id_sets[match_ids] = (state, match, reward, var_names)
 
         if(self.conds is None):
-            conds = Conditions.from_facts(match, _vars, 
-                alpha_flags=[("visible","~semantic"), ('unique_id',)],
-                beta_weight=10.0
-            )
+            conds = conds_from_facts(match, _vars, beta_weight=10.0)
             self.conds = self._base_conds & conds
         else:
-            from cre.matching import (WN_VAR_TYPE, WN_BAD_DEREF,
-                 WN_INFER_UNPROVIDED, WN_FAIL_MATCH)
-            why_nots = self.conds.why_not_match(match)
             removals = []
-            for obj, wn in why_nots:
-                kind = wn['kind']
-                v_ind0 = wn['var_ind0'] 
-                v_ind1 = wn['var_ind1']
+            for wn in self.conds.why_not_match(match):
+                inds = wn.var_inds
 
                 # Allow removals of neighbor/parent
                 #  variables which don't occur in
                 #  the usual matching pattern
-                has_adj_var = (v_ind0 >= len(match) or
-                               v_ind1 >= len(match))
+                has_adj_var = any(i >= len(match) for i in inds)
+                in_match = [i for i in inds if 0 <= i < len(match)]
 
-                if(kind == WN_VAR_TYPE):
+                if(wn.kind == WN_VAR_TYPE):
                     raise NotImplementedError("VAR TYPE")
                     # Should try to upcast type here
-                elif(kind == WN_BAD_DEREF):
-                    raise NotImplementedError("BAD DEREF")
-
-                elif(kind == WN_INFER_UNPROVIDED):
-                    # print("REMOVE VAR", obj, wn)
-                    if(has_adj_var or
-                       match[v_ind0] is not None
-                     ):
-                        removals.append(wn['var_ind0'])
-                elif(kind == WN_FAIL_MATCH):
-                    # print("REMOVE LIT", obj, wn)
-                    if( has_adj_var or
-                        match[v_ind0] is not None and
-                        (v_ind1 == -1 or 
-                        match[v_ind1] is not None)
-                       ):
-                        removals.append((wn['d_ind'], wn['c_ind']))
-            # print(self.conds)
-            # print(removals)     
-            conds = self.conds.remove(removals)
-            # print(conds)
-            # raise ValueError()
-            
+                elif(wn.kind == WN_UNBOUND):
+                    if(has_adj_var or all(match[i] is not None for i in in_match)):
+                        removals.append(wn)
+                elif(wn.kind == WN_FAIL):
+                    if(has_adj_var or all(match[i] is not None for i in in_match)):
+                        removals.append(wn)
+            conds = self.conds.remove(*removals)
             self.conds = self._base_conds & conds
 
         # if(repr(self.skill.how_part) == "NumericalToStr(TensDigit(Add3(CastFloat(a.value), CastFloat(b.value), CastFloat(c.value))))"):
@@ -568,7 +542,7 @@ class MostSpecific(BaseCREWhere):
         for id_set in self.id_sets:
             try:
                 match = [wm.get_fact(id=_id) for _id in id_set]
-                match_base = self._base_conds.check_match(match, wm)
+                match_base = self._base_conds.check_match(match)
                 if(match_base):
                     matches.append(match)
             except KeyError:
@@ -586,6 +560,6 @@ class MostSpecific(BaseCREWhere):
                 okay = True
 
         wm = state.get('working_memory')
-        if(okay and self._base_conds.check_match(match, wm)):
+        if(okay and self._base_conds.check_match(match)):
             return True
         return False

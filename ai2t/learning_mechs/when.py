@@ -2,7 +2,7 @@ import numpy as np
 import warnings
 from abc import ABCMeta
 from abc import abstractmethod
-from cre.utils import PrintElapse
+from ai2t.utils import PrintElapse
 from .registers import register_when
 from ai2t.shared.shared import ElapseLogger
 
@@ -199,46 +199,25 @@ class VectorTransformMixin(RefittableMixin):
         agent = skill.agent
 
         # Initialize Vectorizer
-        from numba.types import f8, i8, string, boolean
-        from cre.transform import Vectorizer
-        self.vectorizer = Vectorizer([f8, string, boolean], one_hot, self.encode_missing)
+        from cre import Vectorizer, Tuple
+        self.vectorizer = Vectorizer(one_hot_nominals=one_hot, encode_missing=self.encode_missing)
 
-        if(self.agent.enumerizer):
+        # Recovers the feature (head, value) behind a vector slot, for display
+        def inv_mapper(key_ind, val_nom):
+            fact = self.vectorizer.invert(int(key_ind), int(val_nom))
+            if(len(fact) == 1):
+                return False, fact, True
+            key = Tuple(*[fact[i] for i in range(len(fact)-1)])
+            if((not self.one_hot or self.encode_missing) and val_nom == 0):
+                val = None
+            else:
+                val = fact[len(fact)-1]
+            return False, key, val
+        self.inv_mapper = inv_mapper
 
-            # Recovers original keys and values before enumerization and vectorization  
-            def inv_mapper(key_ind, val_nom):
-                from cre import Var, CREFunc
-                from cre.tuple_fact import TupleFactProxy
-                if(self.one_hot):
-                    key, nom = self.vectorizer.unvectorize(key_ind)
-                else:
-                    key, nom = self.vectorizer.unvectorize(key_ind, val_nom)
-
-                if(isinstance(key, TupleFactProxy)):
-                    key_head = key[0]
-                    if(isinstance(key_head, (Var, CREFunc))):
-                        typ = key_head.return_type
-
-                    # TODO: Perhaps there is a less hardcoded way of doing this.
-                    elif(key_head == "SkillCand:" or key_head == "SkillValueCount:"):
-                        typ = key[1].return_type
-                else:
-                    typ = key.return_type
-
-                if((not self.one_hot or self.encode_missing) and nom == 0):
-                    val = None
-                else:
-                    val = self.agent.enumerizer.from_enum(nom, typ)
-
-
-                return False, key, val # TODO: 01/14/2025 (is this right?)
-            self.inv_mapper = inv_mapper
-
-        # Initialize or retrive relative_encoder
-        if(encode_relative):
-            from cre.transform import RelativeEncoder
-            # TODO: Backup won't work without fact_types
-            self.relative_encoder = RelativeEncoder(agent.fact_types)
+        # Relative encoders are built per working memory (see transform()).
+        self.relative_encoder = None
+        self._rel_enc_wm = None
 
         self.X_nom = np.empty((0,0), dtype=np.int64)
         self.Y = np.empty(0, dtype=np.int64)
@@ -257,7 +236,10 @@ class VectorTransformMixin(RefittableMixin):
 
         wm = state.get("working_memory")
         if(self.encode_relative):
-            self.relative_encoder.set_in_memset(wm)
+            if(self._rel_enc_wm is not wm):
+                from cre import RelativeEncoder
+                self.relative_encoder = RelativeEncoder(wm)
+                self._rel_enc_wm = wm
             _vars = self.skill.where_lrn_mech._ensure_vars(match)
             # print(":::", self.skill.id_num, "_vars", _vars[0].base_ptr)
 
@@ -268,7 +250,9 @@ class VectorTransformMixin(RefittableMixin):
             #  to find bug associated with this
             # print(match[0], type(match[0]))
             # print(featurized_state)
-            sources = match
+            # The match may hold another state's facts; encode relative to
+            #  this state's facts with the same ids.
+            sources = [wm.get_fact(id=m.id) for m in match]
             if(self.rel_enc_min_sources is not None):
                 # print("rel_enc_min_sources", self.rel_enc_min_sources)
                 # Note: setting rel_enc_min_sources = 1 only uses 
@@ -292,7 +276,7 @@ class VectorTransformMixin(RefittableMixin):
             # print('--------------------------------------')
             
 
-        continuous, nominal = self.vectorizer(featurized_state)
+        nominal, continuous = self.vectorizer.apply(featurized_state)
         #### -------Print mapping------------####
         # print(self.skill)
         # print(self.vectorizer)

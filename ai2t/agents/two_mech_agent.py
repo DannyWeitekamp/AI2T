@@ -2,7 +2,7 @@ import numpy as np
 from ai2t.agents.cre_agent import CREAgent, Skill as CRESkill, SkillApplication
 from ai2t.learning_mechs.when import VectorTransformMixin
 
-from cre.utils import PrintElapse
+from ai2t.utils import PrintElapse
 from datetime import datetime
 
 

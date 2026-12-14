@@ -490,7 +490,7 @@ def generalize_method_items(items, subseq, edits, alignment):
     return new_items
    
 
-from cre.utils import PrintElapse
+from ai2t.utils import PrintElapse
 
 class SeqParse:
     def __init__(self, method=None, method_app=None, span=(0,1), subseq=[], alignment=None, gen_penl=0.0):

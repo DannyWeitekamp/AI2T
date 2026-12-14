@@ -3,7 +3,7 @@ from .base import PrimSkill, MacroSkill, SkillApp, MethodSkill, SkillGrammar, Sy
 from .parse import RHSChange, get_best_changes, best_alignment, parse_w_changes, apply_grammar_changes#, propose_child_apps
 import numpy as np
 from numba import njit
-from cre.utils import PrintElapse
+from ai2t.utils import PrintElapse
 from ..registers import register_process
 from ai2t.agents.cre_agent import SkillApplication
 from copy import copy

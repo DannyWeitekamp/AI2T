@@ -1,19 +1,16 @@
-from numba.types import f8, string, boolean
 import numpy as np
-from cre import MemSet, CREFunc, UntypedCREFunc, Fact, FactProxy
+from cre import FactSet, Func, Var, Flattener
 from ai2t.env.state import State, encode_neighbors
+from ai2t.env.environment import fill_member_defaults
 from ai2t.agents.dipl_base import BaseDIPLAgent
 from ai2t.shared.shared import rand_skill_uid, rand_skill_app_uid, rand_state_uid, ActionLike, Action
-from cre.transform import MemSetBuilder, Flattener, FeatureApplier, RelativeEncoder, Vectorizer, Enumerizer
+from ai2t.prior_knowledge.feature_factory import apply_features
 
-from cre.utils import PrintElapse
-from cre import TF
-from cre.gval import new_gval
+from ai2t.utils import PrintElapse
 import itertools
 from itertools import chain
 from copy import copy
 
-from numba.core.runtime.nrt import rtsys
 import gc
 import hashlib
 import base64
@@ -23,29 +20,26 @@ from datetime import datetime
 from typing import Union, List, Tuple
 
 
-def used_bytes(garbage_collect=True):
-    # if(garbage_collect): gc.collect()
-    stats = rtsys.get_allocation_stats()
-    # print(stats)
-    return stats.alloc-stats.free
 
 # -----------------------
 # : Function minimal_str + get_info
 
 def minimal_func_str(func, ignore_funcs=[]):
-        if(isinstance(func, CREFunc)):
+        if(isinstance(func, Func)):
             return func.minimal_str(ignore_funcs=ignore_funcs)
+        elif(isinstance(func, Var)):
+            return func.get_base().get_alias()
         else:
             return str(func)
 
 def func_get_info(func, ignore_funcs=[]):
     var_infos = []
-    if(isinstance(func, CREFunc)):
-        for alias, typ in zip(func.base_var_aliases, func.arg_types):
-            var_infos.append({"alias" : alias, "type" : str(typ)})
+    if(isinstance(func, Func)):
+        for var, typ in zip(func.vars, func.arg_types):
+            var_infos.append({"alias" : var.get_alias(), "type" : typ.name})
         min_str = minimal_func_str(func, ignore_funcs)
     else:
-        min_str = str(func)
+        min_str = minimal_func_str(func)
 
     return {
         "repr" : repr(func),
@@ -60,6 +54,19 @@ def action_uid(state, action):
     h.update(repr(action).encode('utf-8'))
     # Limit length to 30 chars to be consistent with other hashes 
     return f"AC_{base64.b64encode(h.digest(), altchars=b'AB')[:30].decode('utf-8')}"
+
+# A how-part is a Func, a Var (a depth-0 explanation: the value itself), or a
+#  constant. These give its argument count and, per argument, the Vars it
+#  reads (as Func.head_vars).
+def how_n_args(how_part):
+    if(isinstance(how_part, Func)):
+        return how_part.n_args
+    return 1 if isinstance(how_part, Var) else 0
+
+def how_head_vars(how_part):
+    if(isinstance(how_part, Func)):
+        return how_part.head_vars
+    return [[how_part]] if isinstance(how_part, Var) else []
 
 def _json_friendly_action(action):
     if(hasattr(action, 'get_info')):
@@ -123,9 +130,9 @@ class Skill(object):
 
     def __call__(self, *match):
         args = match[1:]
-        if(hasattr(self.how_part, '__call__')):
-            if(len(args) != self.how_part.n_args):
-                raise ValueError(f"Incorrect number of args: {len(args)}, for skill how-part {self.how_part} with {self.how_part.n_args} positional arguments.")
+        if(isinstance(self.how_part, (Func, Var))):
+            if(len(args) != how_n_args(self.how_part)):
+                raise ValueError(f"Incorrect number of args: {len(args)}, for skill how-part {self.how_part} with {how_n_args(self.how_part)} positional arguments.")
 
             try:
                 val = self.how_part(*args)
@@ -316,7 +323,7 @@ class SkillApplication(object):
             
         }
         if(self.skill and len(self.match) > 1):
-            hvs = self.skill.how_part.head_vars
+            hvs = how_head_vars(self.skill.how_part)
             head_vals = [hv[0](m) for hv, m in zip(hvs, self.match[1:])]
             info['head_vals'] = head_vals
 
@@ -483,53 +490,37 @@ class AppGroupAnnotation():
 # : CREAgent
 
 
+def _completeness_key(action):
+    ''' The (selection, action_type, value) of an Action or SkillApplication.'''
+    sel, action_type, inp = action.as_tuple()
+    if(isinstance(inp, dict)):
+        inp = inp.get('value', inp)
+    return (sel, action_type, str(inp))
+
+
 class CREAgent(BaseDIPLAgent):
     skill_cls = Skill
 
 # ------------------------------------------------
 # : __init__
     def init_processesors(self):
-        # The types that visible attributes / features can take.
-        val_types = set([f8,string,boolean])
-        for fact_type in self.fact_types:
-            for _, attr_spec in fact_type.filter_spec("visible").items():
-                # print(attr_spec)
-                val_types.add(attr_spec['type'])
-        
         for func in self.feature_set:
-            # print(op, type(op), isinstance(op, Op))
-            if(isinstance(func, UntypedCREFunc)):
-                raise ValueError(
-                "Feature functions must be typed. Specify signature in definition. " +
-                "For instance @CREFunc(signature = unicode_type(unicode_type,unicode_type))."
-                )
-            val_types.add(func.signature.return_type)
-
-        self.memset_builder = MemSetBuilder()
-        self.enumerizer = Enumerizer()
-        self.flattener = Flattener(self.fact_types,
-            in_memset=None, id_attr="id", enumerizer=self.enumerizer)
-        self.feature_applier = FeatureApplier(self.feature_set)
-
-        # self.relative_encoder = RelativeEncoder(self.fact_types, in_memset=None, id_attr='id')
-        # self.vectorizer = Vectorizer(val_types)
+            if(not isinstance(func, Func)):
+                raise ValueError(f"Feature functions must be Funcs, got {func!r}.")
 
         state_cls = self.state_cls = State(self)
 
-
-        @state_cls.register_transform(is_incremental=True, prereqs=['working_memory'])
+        # Flat facts (var.attr, value) for each visible member, with vars
+        #  named by fact id.
+        @state_cls.register_transform(is_incremental=False, prereqs=['working_memory'])
         def flat(state):
             wm = state.get('working_memory')
-            flattener = self.flattener
-            return flattener(wm)
+            return Flattener(use_vars=True).apply(wm)
 
-        @state_cls.register_transform(is_incremental=len(self.extra_features)==0, prereqs=['flat'])
+        @state_cls.register_transform(is_incremental=False, prereqs=['flat'])
         def flat_featurized(state):
             flat = state.get('flat')
-            feature_applier = self.feature_applier
-            featurized_state = feature_applier(flat)
-
-            featurized_state = featurized_state.copy()
+            featurized_state = apply_features(flat, self.feature_set)
             for extra_feature in self.extra_features:
                 featurized_state = extra_feature(self, state, featurized_state)
 
@@ -538,7 +529,7 @@ class CREAgent(BaseDIPLAgent):
         @state_cls.register_transform(is_incremental=False, prereqs=['working_memory'])
         def py_dict(state):
             wm = state.get('working_memory')
-            return wm.as_dict(key_attr='id')
+            return wm.as_dict(unique_id_as_key=True)
         
 
     def __init__(self, encode_neighbors=True, **config):
@@ -554,7 +545,7 @@ class CREAgent(BaseDIPLAgent):
                 from ai2t.learning_mechs.process.process import PreseqTracker
                 self.rollout_preseq_tracker = PreseqTracker()
 
-        self.working_memory = MemSet()
+        self.working_memory = FactSet()
         self.init_processesors()
         self.skills = {}
         self.skill_apps_by_uid = {}
@@ -586,8 +577,8 @@ class CREAgent(BaseDIPLAgent):
                         # print()
                         # for _id, obj in state.items():
                         #     print(obj)
-                    wm = self.memset_builder(state, MemSet())
-                elif(isinstance(state, MemSet)):
+                    wm = FactSet.from_py(fill_member_defaults(state), ignore_unknown_keys=True)
+                elif(isinstance(state, FactSet)):
                     wm = state
                 else:
                     raise ValueError(f"Unrecognized State Type: \n{state}")
@@ -773,8 +764,8 @@ class CREAgent(BaseDIPLAgent):
         cert_diffs = max_cert-certainty
 
         for sa, cert, cert_diff in zip(skill_apps, certainty, cert_diffs):
-            sa.certainty = np.nan_to_num(cert, 0)
-            sa.cert_diff = np.nan_to_num(cert_diff, 1)
+            sa.certainty = np.nan_to_num(cert, nan=0.0)
+            sa.cert_diff = np.nan_to_num(cert_diff, nan=0.0)
 
     def get_skill_applications(self, state,
             is_start=None,
@@ -1220,9 +1211,9 @@ class CREAgent(BaseDIPLAgent):
                 }
 
                 # If is not constant add the values that were used 
-                if(isinstance(func, CREFunc)):
+                if(isinstance(func, (Func, Var))):
                     head_vals = []
-                    for i, hvs in enumerate(func.head_vars):
+                    for i, hvs in enumerate(how_head_vars(func)):
                         hv = hvs[0] #TODO: currently only supports single head for each base var
                         head_vals.append(hv(args[i]))#.resolve_deref())
                     expl['head_vals'] = head_vals
@@ -1311,7 +1302,7 @@ class CREAgent(BaseDIPLAgent):
             # Special null state for done
             if(action.selection == "done"):
                 # print("SEL IS DONE!")
-                next_wm = MemSet()
+                next_wm = FactSet()
                 next_state = self.standardize_state(next_wm)
                 next_state.is_done = True
             # Otherwise standarize the input state
@@ -1327,7 +1318,7 @@ class CREAgent(BaseDIPLAgent):
         # print("PNS", state.get('__uid__')[:5], next_state.get('__uid__')[:5])
         if(json_friendly):
             next_state = {'state_uid' : state_uid, 'next_state_uid' : next_state_uid,
-                          'next_state': next_wm.as_dict(key_attr='id'),
+                          'next_state': next_wm.as_dict(unique_id_as_key=True),
                          }
             # print("next_state RESP:", next_state['next_state_uid'])
             # for _id, d in next_state['next_state'].items():
@@ -2224,6 +2215,10 @@ class CREAgent(BaseDIPLAgent):
     def _load_profile_line(self, line):
         import json
         item = json.loads(line)
+        # Older profiles (e.g. AL_Train's) list 'sais' with 'inputs'
+        if('actions' not in item):
+            item['actions'] = [{k if k != 'inputs' else 'input' : v for k,v in x.items()}
+                               for x in item['sais']]
         profile_actions = [Action(x) for x in item['actions']]
         state = item['state']
         is_start = len(item['hist'])==0
@@ -2262,11 +2257,15 @@ class CREAgent(BaseDIPLAgent):
                 # Find the difference of the sets 
                 # profile_action_strs = set([str(s) for s in profile_actions])
                 # agent_action_strs = [str(s.get_info()) for s in agent_actions]
-                set_agent_actions = set(agent_actions)
-                set_profile_actions = set(profile_actions)
-                missing = set_profile_actions - set_agent_actions
-                extra = set_agent_actions - set_profile_actions
-                correct = set_agent_actions.intersection(set_profile_actions)
+                # Compare by (selection, action_type, value), since skill apps
+                #  only equal each other, and inputs may be {'value' : x} or x.
+                agent_by_key = {_completeness_key(a) : a for a in agent_actions}
+                profile_by_key = {_completeness_key(a) : a for a in profile_actions}
+                set_agent_actions = set(agent_by_key)
+                set_profile_actions = set(profile_by_key)
+                missing = [profile_by_key[k] for k in set_profile_actions - set_agent_actions]
+                extra = [agent_by_key[k] for k in set_agent_actions - set_profile_actions]
+                correct = [agent_by_key[k] for k in set_agent_actions & set_profile_actions]
                 n_diff = len(missing) + len(extra)
 
                 # if(n_diff > 0):
@@ -2322,7 +2321,7 @@ class CREAgent(BaseDIPLAgent):
                     n_correct += n_diff == 0
 
                 total_states += 1
-                if(len(agent_actions) > 0 and agent_actions[0] in set_profile_actions):
+                if(len(agent_actions) > 0 and _completeness_key(agent_actions[0]) in set_profile_actions):
                     n_first_correct += 1
         
         if(print_diff):
@@ -2332,13 +2331,13 @@ class CREAgent(BaseDIPLAgent):
                 if(n_diffs != 0):
                     print(f"--DIFF: {diff['problem']} {diff['hist']} --")
                     for m in diff['-']:
-                        print("  -", m['selection'], m['inputs']['value'])
+                        print("  -", *_completeness_key(m)[::2])
                     for m in diff['+']:
-                        print("  +", m['selection'], m['inputs']['value'])
+                        print("  +", *_completeness_key(m)[::2])
                 if(print_correct == True or 
                    print_correct=="when_diff" and n_diffs > 0):
                     for m in diff['=']:
-                        print("  =", m['selection'], m['inputs']['value'])    
+                        print("  =", *_completeness_key(m)[::2])    
 
 
         completeness = n_correct / total

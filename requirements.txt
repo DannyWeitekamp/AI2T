@@ -17,6 +17,6 @@ pytest
 multiprocess
 scikit-learn
 dill
-numba==0.58.1
-cre
+numba>=0.59
+cre @ git+https://github.com/DannyWeitekamp/CCRE.git
 stand @ git+https://github.com/DannyWeitekamp/STAND.git

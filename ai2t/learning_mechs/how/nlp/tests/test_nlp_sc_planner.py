@@ -3,7 +3,7 @@ from ai2t.prior_knowledge.funcs import (
     Add, Add3, Subtract, Multiply, OnesDigit, TensDigit, CastFloat,
     Divide, Multiply)
 from cre import CREFunc, define_fact, MemSet, Var
-from cre.utils import PrintElapse
+from ai2t.utils import PrintElapse
 from numba.types import f8, unicode_type
 import numpy as np
 

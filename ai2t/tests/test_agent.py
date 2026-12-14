@@ -4,10 +4,6 @@ from ai2t.agents.dipl_base import BaseDIPLAgent
 from ai2t.agents.cre_agent import CREAgent
 from ai2t.tests.test_state import new_mc_addition_state
 
-from numba.types import unicode_type
-from cre import MemSet
-from cre.transform import MemSetBuilder, Flattener, FeatureApplier, RelativeEncoder, Vectorizer
-from cre.default_funcs import Equals
 
 
 
